@@ -15,7 +15,7 @@
 import os
 import uuid
 from datetime import datetime, timezone
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Sequence
 
 try:
     import boto3
@@ -27,6 +27,7 @@ except ImportError:
     BOTO3_AVAILABLE = False
 
 from config.settings import settings
+from core.account_type import ACCOUNT_PRO
 from core.logging import logger
 
 # kakao_id 유일성 마커 아이템의 user_id 접두사
@@ -152,6 +153,7 @@ class UserRepository:
         initial_credits: int = 0,
         free_policy_arm: Optional[str] = None,
         signup_bonus_pending: int = 0,
+        account_type: Optional[str] = None,
     ) -> Dict[str, Any]:
         """신규 사용자 생성 (가입 보너스 크레딧 포함)
 
@@ -159,6 +161,8 @@ class UserRepository:
                          보상형 광고 보상 방식 결정과 실험 분석에 쓴다.
         signup_bonus_pending: 아직 지급하지 않은 가입 보너스. 보너스 지급 트랜잭션이
                          이 속성을 지우므로, 지급이 실패하면 다음 로그인에서 다시 지급한다.
+        account_type: "pro" 면 Pro 계정으로 저장한다. 손님 계정은 속성을 쓰지 않는다
+                         (기존 회원과 같은 모양 - core/account_type.py).
         """
         now = _now_iso()
         item: Dict[str, Any] = {
@@ -178,6 +182,8 @@ class UserRepository:
             item["free_policy_arm"] = free_policy_arm
         if signup_bonus_pending > 0:
             item["signup_bonus_pending"] = signup_bonus_pending
+        if account_type == ACCOUNT_PRO:
+            item["account_type"] = ACCOUNT_PRO
 
         # kakao_id 유일성 마커 + 실제 사용자 아이템을 한 트랜잭션으로 기록.
         # GSI 조회는 최종 일관성이라 "조회 후 생성"만으로는 동시 요청에서
@@ -348,6 +354,59 @@ class UserRepository:
             raise
 
         logger.info(f"🔐 계정 상태 변경: user_id={user_id}, status={status}")
+
+    def delete_account(
+        self, user_id: str, kakao_id: str, extra_items: Sequence[Dict[str, Any]] = ()
+    ) -> None:
+        """회원 탈퇴 - 사용자 아이템과 kakao_id 유일성 마커를 한 트랜잭션으로 지운다.
+
+        사용자 아이템(닉네임·이메일·카카오 회원번호·잔액)이 사라지므로 리프레시는 401,
+        크레딧 차감·지급은 attribute_exists 조건에 걸려 실패한다.
+        크레딧 원장(hairme-credit-ledger)과 결제 중복 방지 마커는 결제 기록 보관 의무 때문에
+        남긴다 (이름·연락처 없이 user_id 만 있다).
+        마커는 이 사용자의 것일 때만 지운다 (없으면 그대로 통과).
+        extra_items: 같은 트랜잭션에 넣을 다른 쓰기 (예: 재가입 체험 방지 보관 기록)
+
+        Raises:
+            ValueError: 존재하지 않는 사용자 (이미 탈퇴)
+        """
+        table_name = self.table.name
+        try:
+            self.table.meta.client.transact_write_items(
+                TransactItems=[
+                    {
+                        "Delete": {
+                            "TableName": table_name,
+                            "Key": {"user_id": user_id},
+                            "ConditionExpression": "attribute_exists(user_id)",
+                        }
+                    },
+                    {
+                        "Delete": {
+                            "TableName": table_name,
+                            "Key": {"user_id": kakao_marker_id(kakao_id)},
+                            "ConditionExpression": (
+                                "attribute_not_exists(user_id) OR ref_user_id = :uid"
+                            ),
+                            "ExpressionAttributeValues": {":uid": user_id},
+                        }
+                    },
+                    *extra_items,
+                ]
+            )
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "TransactionCanceledException":
+                reasons = e.response.get("CancellationReasons") or []
+                if reasons and reasons[0].get("Code") == "ConditionalCheckFailed":
+                    raise ValueError("존재하지 않는 사용자입니다")
+            logger.error(
+                "회원 탈퇴 처리 실패: %s | reasons=%s",
+                e.response["Error"]["Message"],
+                e.response.get("CancellationReasons"),
+            )
+            raise
+
+        logger.info(f"👋 회원 탈퇴: user_id={user_id}")
 
 
 # Singleton

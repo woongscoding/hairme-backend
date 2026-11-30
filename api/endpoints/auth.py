@@ -11,16 +11,21 @@ import asyncio
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
+from config.settings import settings
+from core.account_type import ACCOUNT_CUSTOMER, account_type_of_user, is_pro
 from core.logging import log_structured, logger, mask_user_id
 from core.jwt_auth import (
     TOKEN_TYPE_REFRESH,
     create_access_token,
     create_refresh_token,
     decode_token,
+    get_account_type,
     get_current_user_id,
     normalize_token_version,
     token_version_of,
@@ -33,6 +38,9 @@ from database.user_repository import (
 from services.credit_service import RefAlreadyClaimedError, get_credit_service
 from services.free_policy_service import resolve_device_arm, signup_bonus_for
 from services.kakao_auth_service import get_kakao_auth_service
+from services.photo_storage_service import get_photo_storage_service
+from services.pro_records_service import get_pro_records_service
+from services.withdrawal_hold_service import hold_transact_item, recently_withdrawn
 from services.usage_limit_service import get_usage_limit_service, validate_device_id
 
 router = APIRouter()
@@ -93,13 +101,26 @@ def _is_suspended(user: dict) -> bool:
     return status_value is not None and status_value != STATUS_ACTIVE
 
 
-def _issue_tokens(user_id: str, token_version: int) -> dict:
-    """액세스 + 리프레시 토큰 쌍 발급 (둘 다 tv 클레임 포함)"""
+def _issue_tokens(
+    user_id: str, token_version: int, account_type: str = ACCOUNT_CUSTOMER
+) -> dict:
+    """액세스 + 리프레시 토큰 쌍 발급 (둘 다 tv 클레임, Pro 는 acct 클레임 포함)"""
     return {
-        "access_token": create_access_token(user_id, token_version),
-        "refresh_token": create_refresh_token(user_id, token_version),
+        "access_token": create_access_token(user_id, token_version, account_type),
+        "refresh_token": create_refresh_token(user_id, token_version, account_type),
         "token_type": "bearer",
     }
+
+
+def _account_type_mismatch_response() -> JSONResponse:
+    """이미 있는 계정과 다른 앱으로 로그인한 경우 (손님 계정 ↔ Pro 계정 전환 금지)"""
+    return JSONResponse(
+        status_code=403,
+        content={
+            "error": "account_type_mismatch",
+            "message": "이 카카오 계정은 다른 앱에서 가입되어 있어 로그인할 수 없습니다.",
+        },
+    )
 
 
 def _public_user(user: dict) -> dict:
@@ -184,6 +205,9 @@ async def kakao_login(request: Request, body: KakaoLoginRequest):
     """
     kakao_service = get_kakao_auth_service()
     profile = await kakao_service.verify_access_token(body.kakao_access_token)
+    # 토큰을 발급한 카카오 앱으로 정해진 계정 유형 (클라이언트 입력이 아니다)
+    account_type = profile.get("account_type") or ACCOUNT_CUSTOMER
+    pro = is_pro(account_type)
 
     try:
         user_repo = get_user_repository()
@@ -191,18 +215,34 @@ async def kakao_login(request: Request, body: KakaoLoginRequest):
 
         is_new_user = user is None
         arm: Optional[str] = None
+        pro_bonus = 0
+        bonus_held = False
         if is_new_user:
-            arm = _signup_arm(body.device_id)
             try:
-                user = user_repo.create(
-                    kakao_id=profile["kakao_id"],
-                    nickname=profile["nickname"],
-                    email=profile.get("email"),
-                    initial_credits=0,
-                    free_policy_arm=arm,
-                    # 실험군 기기로 가입하면 보너스가 줄어든다 (free_policy_service 참고)
-                    signup_bonus_pending=signup_bonus_for(arm),
-                )
+                if pro:
+                    # 탈퇴 후 보관 기간(약 6개월) 안에 다시 가입하면 체험을 주지 않는다
+                    bonus_held = recently_withdrawn(profile["kakao_id"])
+                    pro_bonus = 0 if bonus_held else settings.PRO_SIGNUP_BONUS_CREDITS
+                    # Pro 계정은 무료 정책 실험에 넣지 않는다 (기기 코호트 등록도 하지 않음)
+                    user = user_repo.create(
+                        kakao_id=profile["kakao_id"],
+                        nickname=profile["nickname"],
+                        email=profile.get("email"),
+                        initial_credits=0,
+                        signup_bonus_pending=pro_bonus,
+                        account_type=account_type,
+                    )
+                else:
+                    arm = _signup_arm(body.device_id)
+                    user = user_repo.create(
+                        kakao_id=profile["kakao_id"],
+                        nickname=profile["nickname"],
+                        email=profile.get("email"),
+                        initial_credits=0,
+                        free_policy_arm=arm,
+                        # 실험군 기기로 가입하면 보너스가 줄어든다 (free_policy_service 참고)
+                        signup_bonus_pending=signup_bonus_for(arm),
+                    )
             except UserAlreadyExistsError:
                 # 동시 요청이 먼저 가입시킴 - 기존 로그인으로 전환 (보너스 없음)
                 user = await _resolve_raced_user(user_repo, profile["kakao_id"])
@@ -225,12 +265,38 @@ async def kakao_login(request: Request, body: KakaoLoginRequest):
                 detail="이용이 정지된 계정입니다. 고객센터에 문의해주세요.",
             )
 
-        if is_new_user:
-            bonus = _grant_pending_signup_bonus(user, signup_bonus_for(arm))
-            log_structured(
-                "signup",
-                {"user_id": mask_user_id(user["user_id"]), "arm": arm, "bonus": bonus},
+        # 손님 계정을 Pro 앱으로(또는 반대로) 쓰지 못하게 한다.
+        # 카카오 회원번호는 앱마다 따로 나오므로 보통은 생기지 않는다.
+        if account_type_of_user(user) != account_type:
+            logger.warning(
+                f"⛔ 계정 유형 불일치 로그인 거절: user_id={mask_user_id(user['user_id'])}, "
+                f"login={account_type}"
             )
+            return _account_type_mismatch_response()
+
+        if is_new_user:
+            if pro:
+                bonus = _grant_pending_signup_bonus(user, pro_bonus)
+                log_structured(
+                    "signup",
+                    {
+                        "user_id": mask_user_id(user["user_id"]),
+                        "arm": None,
+                        "bonus": bonus,
+                        "account_type": account_type,
+                        "bonus_held": bonus_held,
+                    },
+                )
+            else:
+                bonus = _grant_pending_signup_bonus(user, signup_bonus_for(arm))
+                log_structured(
+                    "signup",
+                    {
+                        "user_id": mask_user_id(user["user_id"]),
+                        "arm": arm,
+                        "bonus": bonus,
+                    },
+                )
         else:
             user_repo.update_last_login(user["user_id"])
             # 가입 때 보너스 지급이 실패한 계정이면 지금 다시 지급.
@@ -255,7 +321,7 @@ async def kakao_login(request: Request, body: KakaoLoginRequest):
         )
 
     return {
-        **_issue_tokens(user["user_id"], _user_token_version(user)),
+        **_issue_tokens(user["user_id"], _user_token_version(user), account_type),
         "is_new_user": is_new_user,
         "user": _public_user(user),
     }
@@ -308,7 +374,8 @@ async def refresh_token(request: Request, body: RefreshRequest):
             detail="만료된 세션입니다. 다시 로그인해주세요.",
         )
 
-    return _issue_tokens(user_id, current_version)
+    # 계정 유형은 회원 행 기준 (토큰 클레임이 아니라) - 갱신 후에도 Pro 가 유지된다
+    return _issue_tokens(user_id, current_version, account_type_of_user(user))
 
 
 @router.post("/auth/logout-all")
@@ -349,16 +416,147 @@ async def get_me(user_id: str = Depends(get_current_user_id)):
     return {"user": _public_user(user)}
 
 
+def _withdrawal_error(status_code: int, error: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code, content={"error": error, "message": message}
+    )
+
+
+@router.delete("/auth/me")
+@limiter.limit("5/minute")
+async def withdraw(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+    account_type: str = Depends(get_account_type),
+):
+    """
+    회원 탈퇴 (지금은 Pro 계정만)
+
+    1. pro/results/{user_id}/ 의 결과 사진과 공유 주소 연결 정보를 지운다.
+       실패하면 503 으로 멈춘다 (계정이 남아 있어야 다시 시도할 수 있다).
+    2. 손님 기록(services/pro_records_service.py)을 전부 지운다: pro/records/{user_id}/ 사진 →
+       손님 기록 테이블의 이 디자이너 파티션. 실패하면 503 (위와 같은 이유).
+       테이블이 설정되지 않았거나 아직 없으면 지울 것이 없으므로 건너뛴다.
+    3. 회원 행과 카카오 유일성 마커를 지운다. 남은 합성 횟수는 사라진다.
+       크레딧 원장·결제 마커는 결제 기록 보관을 위해 남긴다 (user_id 만 있음).
+       같은 트랜잭션에서 카카오 회원번호를 되돌릴 수 없게 바꾼 값을 약 6개월 보관한다
+       (그 기간의 재가입에는 체험을 주지 않는다 - services/withdrawal_hold_service.py).
+    이미 탈퇴한 계정의 재요청(같은 액세스 토큰)은 결과 폴더·손님 기록만 다시 확인하고 성공으로 답한다.
+
+    손님 계정은 403 withdrawal_not_supported (이번 범위 밖).
+    카카오 연결 끊기(unlink)는 앱이 카카오 SDK 로 한다.
+
+    Returns:
+        {"success": true, "deleted_results": int, "deleted_records": int(지운 손님 수)}
+    """
+    not_supported = _withdrawal_error(
+        403,
+        "withdrawal_not_supported",
+        "이 앱에서는 탈퇴를 지원하지 않는 계정입니다. 고객센터로 문의해주세요.",
+    )
+    if not is_pro(account_type):
+        return not_supported
+
+    user_repo = get_user_repository()
+    try:
+        user = user_repo.get_by_id_consistent(user_id)
+    except Exception as e:
+        logger.error(f"❌ 탈퇴 사용자 조회 실패: {str(e)}")
+        return _withdrawal_error(
+            503,
+            "withdrawal_failed",
+            "탈퇴 처리에 실패했습니다. 잠시 후 다시 시도해주세요.",
+        )
+    if user is not None and not is_pro(account_type_of_user(user)):
+        return not_supported
+
+    try:
+        deleted_results = await run_in_threadpool(
+            get_photo_storage_service().delete_user_results, user_id, True
+        )
+    except Exception as e:
+        logger.error(
+            f"❌ 탈퇴 결과 사진 삭제 실패: user_id={mask_user_id(user_id)}, {str(e)}"
+        )
+        return _withdrawal_error(
+            503,
+            "withdrawal_failed",
+            "탈퇴 처리에 실패했습니다. 잠시 후 다시 시도해주세요.",
+        )
+
+    try:
+        deleted_records = await run_in_threadpool(
+            get_pro_records_service().delete_all_records, user_id
+        )
+    except Exception as e:
+        logger.error(
+            f"❌ 탈퇴 손님 기록 삭제 실패: user_id={mask_user_id(user_id)}, "
+            f"{type(e).__name__}"
+        )
+        return _withdrawal_error(
+            503,
+            "withdrawal_failed",
+            "탈퇴 처리에 실패했습니다. 잠시 후 다시 시도해주세요.",
+        )
+
+    if user is not None:
+        try:
+            user_repo.delete_account(
+                user_id,
+                user["kakao_id"],
+                extra_items=[hold_transact_item(user["kakao_id"])],
+            )
+        except ValueError:
+            pass  # 동시 요청이 먼저 지움
+        except Exception as e:
+            logger.error(
+                f"❌ 탈퇴 회원 삭제 실패: user_id={mask_user_id(user_id)}, {str(e)}"
+            )
+            return _withdrawal_error(
+                503,
+                "withdrawal_failed",
+                "탈퇴 처리에 실패했습니다. 잠시 후 다시 시도해주세요.",
+            )
+
+    log_structured(
+        "account_withdrawn",
+        {
+            "user_id": mask_user_id(user_id),
+            "account_type": account_type,
+            "deleted_results": deleted_results,
+            "deleted_records": deleted_records,
+            "already_deleted": user is None,
+        },
+    )
+    return {
+        "success": True,
+        "deleted_results": deleted_results,
+        "deleted_records": deleted_records,
+    }
+
+
 @router.patch("/auth/me/consent")
 async def update_consent(
-    body: ConsentRequest, user_id: str = Depends(get_current_user_id)
+    body: ConsentRequest,
+    user_id: str = Depends(get_current_user_id),
+    account_type: str = Depends(get_account_type),
 ):
     """
     원본 사진 AI 학습 활용 동의 변경 (선택 동의)
 
     동의 시: 이후 합성 요청의 원본 사진이 학습용으로 저장됨.
     철회 시: 이후 저장 중단 (기존 저장분 삭제는 별도 처리 필요).
+
+    Pro 계정은 403: 사진 속 사람이 계정 주인이 아니라 손님이므로 동의를 대신할 수 없다.
     """
+    if is_pro(account_type):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "error": "pro_consent_not_allowed",
+                "message": "이 계정은 사진을 학습에 쓰지 않습니다.",
+            },
+        )
     try:
         get_user_repository().set_training_consent(user_id, body.training_consent)
     except ValueError:
