@@ -153,7 +153,7 @@ jobs:
             -f Dockerfile.lambda \
             -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
             -t $ECR_REGISTRY/$ECR_REPOSITORY:latest \
-            --platform linux/amd64 \
+            --platform linux/amd64 --provenance=false --sbom=false \
             .
 
           echo "image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
@@ -509,7 +509,7 @@ jobs:
             -f Dockerfile.beauty \
             -t $ECR_REGISTRY/hairme-beauty:$IMAGE_TAG \
             -t $ECR_REGISTRY/hairme-beauty:latest \
-            --platform linux/amd64 \
+            --platform linux/amd64 --provenance=false --sbom=false \
             .
 
           # push 전 스모크 테스트: Lambda 런타임 에뮬레이터로 /api/health 호출 + 핵심 모듈 import
